@@ -3449,11 +3449,11 @@ document.addEventListener("DOMContentLoaded", () => {
         window.__KNOWME_CAPABILITY__ = cap;
         const qualityProfile = cap.profile;
         const isOptimizedProfile = qualityProfile === "optimized";
-        const deviceTier = qualityProfile === "full"
-            ? (isPhone ? "tablet" : "desktop")
-            : (isPhone ? "mobile" : (isTablet ? "tablet" : "desktop"));
+        const deviceFormFactor = isPhone ? "mobile" : (isTablet ? "tablet" : "desktop");
+        cap.formFactor = deviceFormFactor;
+        const deviceTier = deviceFormFactor;
         const isMobile = isPhone || isTablet;
-        const lowPower = qualityProfile !== "full" || cores <= 4 || memory <= 4;
+        const lowPower = qualityProfile !== "full" || (rawCores !== null && rawCores <= 4) || (rawMemory !== null && rawMemory <= 4);
 
         if (qualityProfile === "classic") {
             document.body.classList.add("has-knowme-fallback");
@@ -3570,7 +3570,9 @@ document.addEventListener("DOMContentLoaded", () => {
         renderer.outputColorSpace = THREE.SRGBColorSpace;
         renderer.toneMapping = THREE.ACESFilmicToneMapping;
         renderer.toneMappingExposure = 1.04;
-        renderer.shadowMap.enabled = false;
+        const enableAdaptiveShadows = qualityProfile === "full";
+        renderer.shadowMap.enabled = enableAdaptiveShadows;
+        if (enableAdaptiveShadows) renderer.shadowMap.type = THREE.PCFSoftShadowMap;
         renderer.info.autoReset = true;
 
         const journeyStartTime = performance.now();
@@ -3714,6 +3716,19 @@ document.addEventListener("DOMContentLoaded", () => {
         worldGraph.lighting.add(new THREE.HemisphereLight(0xb2e4fc, 0x182b37, 1.32));
         const moonLight = new THREE.DirectionalLight(0xcbe8ff, 1.62);
         moonLight.position.set(-16, 24, 14);
+        if (renderer.shadowMap.enabled) {
+            moonLight.castShadow = true;
+            const sRes = isPhone ? 512 : 1024;
+            moonLight.shadow.mapSize.set(sRes, sRes);
+            moonLight.shadow.camera.near = 2;
+            moonLight.shadow.camera.far = 120;
+            moonLight.shadow.camera.left = -42;
+            moonLight.shadow.camera.right = 42;
+            moonLight.shadow.camera.top = 42;
+            moonLight.shadow.camera.bottom = -42;
+            moonLight.shadow.bias = -0.0006;
+            moonLight.shadow.normalBias = 0.04;
+        }
         worldGraph.lighting.add(moonLight);
         const rimFillLight = new THREE.DirectionalLight(0x4cb8d8, 0.42);
         rimFillLight.position.set(18, 12, -48);
@@ -4372,6 +4387,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const terrain = new THREE.Mesh(terrainGeometry, terrainMaterial);
         terrain.position.z = -62;
         terrain.frustumCulled = false;
+        terrain.receiveShadow = renderer.shadowMap.enabled;
         worldGraph.terrain.add(terrain);
 
         /* =========================================================
@@ -4936,7 +4952,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
         boughGeo.setAttribute("aWindTip", new THREE.InstancedBufferAttribute(foliageWindTips, 2));
         snowPadGeo.setAttribute("aWindTip", new THREE.InstancedBufferAttribute(snowPadWindTips, 2));
-        trunkMeshes.forEach((m, i) => { m.count = archTreeCounts[i]; m.instanceMatrix.setUsage(THREE.StaticDrawUsage); worldGraph.trees.add(m); });
+        trunkMeshes.forEach((m, i) => { m.count = archTreeCounts[i]; m.castShadow = renderer.shadowMap.enabled; m.instanceMatrix.setUsage(THREE.StaticDrawUsage); worldGraph.trees.add(m); });
         branchMeshes.forEach((m, i) => { m.count = archTreeCounts[i]; m.instanceMatrix.setUsage(THREE.StaticDrawUsage); worldGraph.trees.add(m); });
         foliageMesh.count = fIdx;
         foliageMesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
@@ -5089,7 +5105,7 @@ document.addEventListener("DOMContentLoaded", () => {
             dummy.updateMatrix();
             rockLeeDrifts.setMatrixAt(ri, dummy.matrix);
         });
-        rockMeshes.forEach((m, i) => { m.count = rockCounts[i]; m.instanceMatrix.setUsage(THREE.StaticDrawUsage); worldGraph.rocks.add(m); });
+        rockMeshes.forEach((m, i) => { m.count = rockCounts[i]; m.castShadow = renderer.shadowMap.enabled; m.receiveShadow = renderer.shadowMap.enabled; m.instanceMatrix.setUsage(THREE.StaticDrawUsage); worldGraph.rocks.add(m); });
         rockLeeDrifts.instanceMatrix.setUsage(THREE.StaticDrawUsage);
         worldGraph.rocks.add(rockLeeDrifts);
 
@@ -5267,6 +5283,8 @@ document.addEventListener("DOMContentLoaded", () => {
         }
         dummy.rotation.order = "XYZ";
         domeBlocks.count = domeIndex;
+        domeBlocks.castShadow = renderer.shadowMap.enabled;
+        domeBlocks.receiveShadow = renderer.shadowMap.enabled;
         finalClearing.add(domeBlocks);
         const keystoneCap = new THREE.Mesh(new THREE.CylinderGeometry(0.84, 1.10, 0.42, 16), iceBlockMaterial);
         keystoneCap.position.set(0, domeBaseY + domeHeight - 0.08, 0);
@@ -9143,12 +9161,19 @@ document.addEventListener("DOMContentLoaded", () => {
 
             if (profile.dpr <= profile.minDpr + 0.01 && frameDuration > targetFrameTime * 1.85) {
                 severeSlowFrames += 1;
-                if (severeSlowFrames >= 90 && !cap.force3D) {
-                    try { sessionStorage.setItem("knowmeCapV1", JSON.stringify({ ...cap, profile: "classic", source: "runtime-downgrade" })); } catch (_) { /* ignore */ }
-                    disposeScene();
-                    canvas.hidden = true;
-                    document.body.classList.remove("has-knowme-scene", "world-house-entry", "world-home-return");
-                    document.body.classList.add("has-knowme-fallback");
+                if (severeSlowFrames >= 90) {
+                    severeSlowFrames = 0;
+                    if (renderer.shadowMap.enabled) {
+                        renderer.shadowMap.enabled = false;
+                        cap.runtimeDowngrade = "shadows-disabled";
+                    } else if (profile.fps > 24) {
+                        profile.fps = Math.max(24, profile.fps - 8);
+                        cap.runtimeDowngrade = `fps-capped-${profile.fps}`;
+                    } else if (typeof snowUniforms !== "undefined" && snowUniforms.visibility.value > 0.45) {
+                        snowUniforms.visibility.value = Math.max(0.45, snowUniforms.visibility.value - 0.2);
+                        cap.runtimeDowngrade = "snow-density-reduced";
+                    }
+                    window.__KNOWME_CAPABILITY__ = cap;
                 }
             } else if (frameDuration < targetFrameTime * 1.35) {
                 severeSlowFrames = Math.max(0, severeSlowFrames - 2);

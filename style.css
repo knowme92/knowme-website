@@ -7375,7 +7375,7 @@ body.has-knowme-fallback > header {
     body.has-knowme-fallback { background-attachment: scroll; }
 }
 @media (prefers-reduced-motion: reduce) {
-    #knowme-journey-canvas { display: none !important; }
+    /* Reduced motion lowers JS animation intensity rather than hiding the 3D canvas. */
     body.has-knowme-scene main > section > * { opacity: 1; pointer-events: auto; }
     body.has-knowme-scene #contact .contact-container {
         position: static; width: auto; opacity: 1; visibility: visible;
