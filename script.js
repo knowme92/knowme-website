@@ -3353,35 +3353,142 @@ document.addEventListener("DOMContentLoaded", () => {
         const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
         const isPhone = (coarsePointer && window.innerWidth <= 760) || window.innerWidth <= 680;
         const isTablet = !isPhone && (coarsePointer || window.innerWidth <= 1080);
-        const deviceTier = isPhone ? "mobile" : (isTablet ? "tablet" : "desktop");
-        const isMobile = isPhone || isTablet;
-        const cores = navigator.hardwareConcurrency || 6;
-        const memory = navigator.deviceMemory || 6;
-        const lowPower = cores <= 4 || memory <= 4;
+        const rawCores = typeof navigator.hardwareConcurrency === "number" ? navigator.hardwareConcurrency : null;
+        const rawMemory = typeof navigator.deviceMemory === "number" ? navigator.deviceMemory : null;
+        const cores = rawCores || 6;
+        const memory = rawMemory || 6;
 
-        if (reducedMotion) {
+        function assessDeviceCapability() {
+            let force3D = false;
+            try {
+                const params = new URLSearchParams(window.location.search);
+                if (params.get("knowme3d") === "1") { force3D = true; sessionStorage.setItem("knowmeForce3D", "1"); }
+                else if (sessionStorage.getItem("knowmeForce3D") === "1") force3D = true;
+            } catch (_) { /* storage unavailable */ }
+
+            const cacheKey = `${screen.width}x${screen.height}:${Math.round((window.devicePixelRatio || 1) * 10)}:${rawCores ?? "n"}:${rawMemory ?? "n"}`;
+            if (!force3D) {
+                try {
+                    const cached = JSON.parse(sessionStorage.getItem("knowmeCapV1") || "null");
+                    if (cached && cached.key === cacheKey && cached.profile) return { ...cached, source: "cache", force3D: false };
+                } catch (_) { /* ignore cache errors */ }
+            }
+
+            let webglVersion = 0;
+            let maxTextureSize = 0;
+            let isSoftware = false;
+            let probeMs = 0;
+            const probeCanvas = document.createElement("canvas");
+            probeCanvas.width = 32;
+            probeCanvas.height = 32;
+            let gl = null;
+            try {
+                gl = probeCanvas.getContext("webgl2", { powerPreference: "high-performance", failIfMajorPerformanceCaveat: false });
+                if (gl) webglVersion = 2;
+                else {
+                    gl = probeCanvas.getContext("webgl", { failIfMajorPerformanceCaveat: false }) || probeCanvas.getContext("experimental-webgl");
+                    if (gl) webglVersion = 1;
+                }
+                if (gl) {
+                    maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 0;
+                    const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+                    if (dbg) {
+                        const rName = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "").toLowerCase();
+                        isSoftware = /swiftshader|llvmpipe|software|mesa offscreen/.test(rName);
+                    }
+                    const t0 = performance.now();
+                    gl.viewport(0, 0, 32, 32);
+                    for (let i = 0; i < 3; i += 1) {
+                        gl.clearColor(0.04, 0.08 + i * 0.02, 0.14, 1);
+                        gl.clear(gl.COLOR_BUFFER_BIT);
+                    }
+                    probeMs = performance.now() - t0;
+                    const loseCtx = gl.getExtension("WEBGL_lose_context");
+                    if (loseCtx) loseCtx.loseContext();
+                }
+            } catch (_) {
+                webglVersion = 0;
+            }
+            probeCanvas.width = 0;
+            probeCanvas.height = 0;
+
+            let score = 0;
+            if (webglVersion === 2) score += 34;
+            else if (webglVersion === 1) score += 20;
+            if (maxTextureSize >= 16384) score += 24;
+            else if (maxTextureSize >= 8192) score += 20;
+            else if (maxTextureSize >= 4096) score += 12;
+            else if (maxTextureSize >= 2048) score += 5;
+
+            if (rawCores === null) score += 14;
+            else if (rawCores >= 8) score += 22;
+            else if (rawCores >= 6) score += 18;
+            else if (rawCores >= 4) score += 12;
+            else score += 4;
+
+            if (rawMemory === null) score += 12;
+            else if (rawMemory >= 8) score += 20;
+            else if (rawMemory >= 4) score += 14;
+            else if (rawMemory >= 2) score += 6;
+
+            if (isSoftware) score -= 45;
+            if (probeMs > 28) score -= 18;
+
+            let renderProfile = "classic";
+            if (webglVersion === 0 || (maxTextureSize > 0 && maxTextureSize < 2048) || isSoftware) renderProfile = "classic";
+            else if (score >= 72) renderProfile = "full";
+            else if (score >= 38) renderProfile = "optimized";
+            if (force3D && webglVersion > 0 && renderProfile === "classic") renderProfile = "optimized";
+
+            const result = { key: cacheKey, profile: renderProfile, score, webglVersion, maxTextureSize, isSoftware, probeMs: Math.round(probeMs * 10) / 10, source: "preflight", force3D };
+            try { sessionStorage.setItem("knowmeCapV1", JSON.stringify(result)); } catch (_) { /* ignore */ }
+            return result;
+        }
+
+        const cap = assessDeviceCapability();
+        window.__KNOWME_CAPABILITY__ = cap;
+        const qualityProfile = cap.profile;
+        const isOptimizedProfile = qualityProfile === "optimized";
+        const deviceTier = qualityProfile === "full"
+            ? (isPhone ? "tablet" : "desktop")
+            : (isPhone ? "mobile" : (isTablet ? "tablet" : "desktop"));
+        const isMobile = isPhone || isTablet;
+        const lowPower = qualityProfile !== "full" || cores <= 4 || memory <= 4;
+
+        if (qualityProfile === "classic") {
             document.body.classList.add("has-knowme-fallback");
             canvas.hidden = true;
-            enableGate("OPEN WEBSITE", "Reduced-motion mode is active. The standard accessible website is ready.");
+            enableGate("OPEN WEBSITE", "Standard website selected automatically for smooth performance on this device.");
+            if (cap.webglVersion > 0 && gate && !gate.querySelector(".knowme-force-3d-btn")) {
+                const tryBtn = document.createElement("button");
+                tryBtn.type = "button";
+                tryBtn.className = "knowme-force-3d-btn";
+                tryBtn.textContent = "Try the 3D World Anyway";
+                tryBtn.style.cssText = "margin-top:12px;background:transparent;border:1px solid rgba(132,216,240,.38);color:#bfeaf7;padding:7px 14px;border-radius:999px;font-size:12px;cursor:pointer;";
+                tryBtn.addEventListener("click", () => {
+                    try { sessionStorage.setItem("knowmeForce3D", "1"); } catch (_) { /* ignore */ }
+                    window.location.reload();
+                });
+                gate.appendChild(tryBtn);
+            }
             return;
         }
 
-        const maxDpr = deviceTier === "mobile"
-            ? (lowPower ? 1.00 : 1.18)
-            : deviceTier === "tablet"
-                ? (lowPower ? 1.12 : 1.25)
-                : (lowPower ? 1.50 : 1.65);
+        const maxDpr = qualityProfile === "full"
+            ? (isPhone ? 1.35 : (isTablet ? 1.50 : 1.65))
+            : (isPhone ? 1.00 : (isTablet ? 1.15 : 1.25));
         const profile = {
             tier: deviceTier,
+            qualityProfile,
             dpr: Math.min(window.devicePixelRatio || 1, maxDpr),
-            minDpr: deviceTier === "mobile" ? 0.72 : (deviceTier === "tablet" ? 0.85 : 1.0),
+            minDpr: isPhone ? 0.72 : (isTablet ? 0.85 : 1.0),
             maxDpr,
-            fps: deviceTier === "mobile" ? (lowPower ? 30 : 45) : deviceTier === "tablet" ? (lowPower ? 36 : 50) : (lowPower ? 45 : 60),
-            terrainX: deviceTier === "mobile" ? 46 : (deviceTier === "tablet" ? 66 : (lowPower ? 82 : 110)),
-            terrainZ: deviceTier === "mobile" ? 80 : (deviceTier === "tablet" ? 108 : (lowPower ? 128 : 168)),
-            trees: deviceTier === "mobile" ? 22 : (deviceTier === "tablet" ? 34 : (lowPower ? 38 : 54)),
-            rocks: deviceTier === "mobile" ? 12 : (deviceTier === "tablet" ? 18 : (lowPower ? 20 : 30)),
-            boughScale: deviceTier === "mobile" ? 0.56 : (deviceTier === "tablet" ? 0.78 : 1.0)
+            fps: reducedMotion ? 30 : (qualityProfile === "full" ? (isPhone ? 45 : 60) : (isPhone ? 30 : 45)),
+            terrainX: isOptimizedProfile ? (isPhone ? 46 : 66) : (isPhone ? 72 : 110),
+            terrainZ: isOptimizedProfile ? (isPhone ? 80 : 108) : (isPhone ? 116 : 168),
+            trees: isOptimizedProfile ? (isPhone ? 22 : 34) : (isPhone ? 36 : 54),
+            rocks: isOptimizedProfile ? (isPhone ? 12 : 18) : (isPhone ? 20 : 30),
+            boughScale: isOptimizedProfile ? (isPhone ? 0.56 : 0.78) : 1.0
         };
 
         let THREE;
@@ -3400,8 +3507,8 @@ document.addEventListener("DOMContentLoaded", () => {
             renderer = new THREE.WebGLRenderer({
                 canvas,
                 alpha: false,
-                antialias: deviceTier === "desktop",
-                powerPreference: deviceTier === "mobile" ? "low-power" : "high-performance",
+                antialias: qualityProfile === "full",
+                powerPreference: isOptimizedProfile ? "low-power" : "high-performance",
                 depth: true,
                 stencil: false,
                 preserveDrawingBuffer: false
@@ -9008,6 +9115,7 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         }
 
+        let severeSlowFrames = 0;
         function adjustQuality(frameDuration) {
             const targetFrameTime = 1000 / profile.fps;
             if (frameDuration > targetFrameTime * 1.18) {
@@ -9031,6 +9139,19 @@ document.addEventListener("DOMContentLoaded", () => {
                 renderer.setPixelRatio(profile.dpr);
                 renderer.setSize(window.innerWidth, window.innerHeight, false);
                 smoothFrameCount = 0;
+            }
+
+            if (profile.dpr <= profile.minDpr + 0.01 && frameDuration > targetFrameTime * 1.85) {
+                severeSlowFrames += 1;
+                if (severeSlowFrames >= 90 && !cap.force3D) {
+                    try { sessionStorage.setItem("knowmeCapV1", JSON.stringify({ ...cap, profile: "classic", source: "runtime-downgrade" })); } catch (_) { /* ignore */ }
+                    disposeScene();
+                    canvas.hidden = true;
+                    document.body.classList.remove("has-knowme-scene", "world-house-entry", "world-home-return");
+                    document.body.classList.add("has-knowme-fallback");
+                }
+            } else if (frameDuration < targetFrameTime * 1.35) {
+                severeSlowFrames = Math.max(0, severeSlowFrames - 2);
             }
         }
 
