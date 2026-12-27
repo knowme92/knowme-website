@@ -7198,7 +7198,8 @@ document.addEventListener("DOMContentLoaded", () => {
                 flowMapSize: flowMapSize,
                 flowScales: 3,
                 transportThreshold: 0.26,
-                iglooShelterEnabled: true
+                iglooShelterEnabled: true,
+                branchSnowEnabled: true
             };
 
             snowUniforms.windDir.value.set(windField.dirX, windField.dirZ);
@@ -7311,6 +7312,107 @@ document.addEventListener("DOMContentLoaded", () => {
         const snowFlakes = new THREE.Points(snowGeometry, snowMaterial);
         snowFlakes.frustumCulled = false;
         scene.add(snowFlakes);
+
+        /* BranchSnowSystem: gust-triggered snow shedding from actual spruce snow-pad positions */
+        const branchSnowCap = deviceTier === "mobile" ? 84 : (deviceTier === "tablet" ? 140 : (lowPower ? 160 : 240));
+        const bsSeeds = [];
+        for (let ti = 0; ti < treeAnchors.length && bsSeeds.length < branchSnowCap * 2; ti += 1) {
+            const tr = treeAnchors[ti];
+            const arch = treeArchetypes[tr.arch];
+            if (!arch || !arch.snowPadList.length) continue;
+            const baseY = groundHeight(tr.x, tr.z) - 0.04;
+            const rotQ = new THREE.Quaternion().setFromAxisAngle(upAxis, tr.rotation);
+            const scaleVec = new THREE.Vector3(tr.scale * tr.widthFactor, tr.scale, tr.scale * tr.widthFactor);
+            const stride = Math.max(1, Math.floor(arch.snowPadList.length / 5));
+            for (let si = 0; si < arch.snowPadList.length; si += stride) {
+                const sp = arch.snowPadList[si];
+                const wp = sp.pos.clone().multiply(scaleVec).applyQuaternion(rotQ);
+                const wx = tr.x + wp.x;
+                const wy = baseY + wp.y + 0.04;
+                const wz = tr.z + wp.z;
+                bsSeeds.push({ x: wx, y: wy, z: wz, gy: groundHeight(wx, wz) });
+            }
+        }
+        const branchSnowCount = Math.min(branchSnowCap, bsSeeds.length);
+        if (branchSnowCount > 0) {
+            const bsPos = new Float32Array(branchSnowCount * 3);
+            const bsGround = new Float32Array(branchSnowCount);
+            const bsMeta = new Float32Array(branchSnowCount * 3);
+            for (let i = 0; i < branchSnowCount; i += 1) {
+                const s = bsSeeds[(i * 7) % bsSeeds.length];
+                bsPos[i * 3] = s.x;
+                bsPos[i * 3 + 1] = s.y;
+                bsPos[i * 3 + 2] = s.z;
+                bsGround[i] = s.gy;
+                bsMeta[i * 3] = ((i * 0.6180339887) % 1) * 5.2;
+                bsMeta[i * 3 + 1] = 0.72 + ((i * 0.3719) % 1) * 0.55;
+                bsMeta[i * 3 + 2] = 0.55 + ((i * 0.2931) % 1) * 0.95;
+            }
+            const branchSnowGeo = new THREE.BufferGeometry();
+            branchSnowGeo.setAttribute("position", new THREE.BufferAttribute(bsPos, 3));
+            branchSnowGeo.setAttribute("aGroundY", new THREE.BufferAttribute(bsGround, 1));
+            branchSnowGeo.setAttribute("aBsMeta", new THREE.BufferAttribute(bsMeta, 3));
+            const branchSnowMat = new THREE.ShaderMaterial({
+                transparent: true,
+                depthWrite: false,
+                uniforms: {
+                    uTime: snowUniforms.time,
+                    uPixelRatio: snowUniforms.pixelRatio,
+                    uVisibility: snowUniforms.visibility,
+                    uWindDir: snowUniforms.windDir,
+                    uWindStrength: snowUniforms.windStrength,
+                    uGust: snowUniforms.gust
+                },
+                vertexShader: `
+                    attribute float aGroundY;
+                    attribute vec3 aBsMeta;
+                    uniform float uTime;
+                    uniform float uPixelRatio;
+                    uniform vec2 uWindDir;
+                    uniform float uWindStrength;
+                    uniform float uGust;
+                    varying float vBsAlpha;
+                    void main() {
+                        float gustMask = smoothstep(0.26, 0.78, uGust);
+                        float cycle = 2.8 + aBsMeta.y * 1.4;
+                        float age = mod(uTime * (0.85 + uGust * 0.45) + aBsMeta.x, cycle);
+                        float fallT = age / cycle;
+                        float drop = 0.5 * 2.1 * age * age * aBsMeta.y;
+                        float drift = age * (0.65 + uWindStrength * 1.35) * (0.55 + fallT * 0.65);
+                        float flutter = sin(uTime * 3.4 + aBsMeta.x * 4.0) * 0.14 * fallT;
+                        vec3 p = position;
+                        p.x += uWindDir.x * drift - uWindDir.y * flutter;
+                        p.z += uWindDir.y * drift + uWindDir.x * flutter;
+                        p.y = max(aGroundY + 0.03, p.y - drop);
+                        float heightAbove = max(0.0, p.y - aGroundY);
+                        float fadeIn = smoothstep(0.0, 0.14, fallT);
+                        float fadeOut = 1.0 - smoothstep(0.68, 0.98, fallT);
+                        float groundFade = smoothstep(0.03, 0.28, heightAbove);
+                        vBsAlpha = gustMask * fadeIn * fadeOut * groundFade * 0.58;
+                        vec4 mv = modelViewMatrix * vec4(p, 1.0);
+                        gl_Position = projectionMatrix * mv;
+                        gl_PointSize = clamp((2.6 + aBsMeta.z * 2.4) * uPixelRatio * (18.0 / max(4.0, -mv.z)), 1.3, 6.4);
+                    }
+                `,
+                fragmentShader: `
+                    uniform float uVisibility;
+                    varying float vBsAlpha;
+                    void main() {
+                        float d = length(gl_PointCoord - 0.5);
+                        float mask = 1.0 - smoothstep(0.14, 0.48, d);
+                        float alpha = mask * vBsAlpha * uVisibility;
+                        if (alpha < 0.02) discard;
+                        gl_FragColor = vec4(vec3(0.86, 0.95, 1.0), alpha);
+                        #include <tonemapping_fragment>
+                        #include <colorspace_fragment>
+                    }
+                `
+            });
+            const branchSnow = new THREE.Points(branchSnowGeo, branchSnowMat);
+            branchSnow.name = "BranchSnowSystem";
+            branchSnow.frustumCulled = false;
+            worldGraph.trees.add(branchSnow);
+        }
 
         /* SurfaceSnowDrift: ground-hugging translucent snow-powder streams conforming to groundHeight(x, z) */
         const wispCount = isMobile ? 28 : (lowPower ? 54 : 96);
@@ -8279,6 +8381,22 @@ document.addEventListener("DOMContentLoaded", () => {
         function onPointerOut(event) {
             if (!event.relatedTarget) onPointerLeave();
         }
+        function onTouchTerrain(event) {
+            if (!event.touches || !event.touches.length) return;
+            const nativeControl = event.target && event.target.closest
+                ? event.target.closest("header, a, button, input, select, textarea, form, .contact-container")
+                : null;
+            if (nativeControl) {
+                onPointerLeave();
+                return;
+            }
+            const t = event.touches[0];
+            pointerTarget.x = clamp01(t.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+            pointerTarget.y = 1 - clamp01(t.clientY / Math.max(1, window.innerHeight)) * 2;
+            pointerEnabled = true;
+            pointerNeedsWorldUpdate = true;
+            pointerActiveTarget = 1;
+        }
         const pointerRaycaster = new THREE.Raycaster();
         pointerRaycaster.firstHitOnly = true;
         function onWorldPanelClick(event) {
@@ -8372,6 +8490,9 @@ document.addEventListener("DOMContentLoaded", () => {
         window.addEventListener("scroll", onScroll, { passive: true });
         window.addEventListener("pointermove", onPointerMove, { passive: true });
         window.addEventListener("pointerout", onPointerOut, { passive: true });
+        window.addEventListener("touchstart", onTouchTerrain, { passive: true });
+        window.addEventListener("touchmove", onTouchTerrain, { passive: true });
+        window.addEventListener("touchend", onPointerLeave, { passive: true });
         window.addEventListener("pointerdown", onWorldPanelClick, { passive: true });
         window.addEventListener("wheel", onWorldPanelWheel, { passive: false });
         window.addEventListener("resize", onResize, { passive: true });
@@ -8715,6 +8836,9 @@ document.addEventListener("DOMContentLoaded", () => {
             window.removeEventListener("scroll", onScroll);
             window.removeEventListener("pointermove", onPointerMove);
             window.removeEventListener("pointerout", onPointerOut);
+            window.removeEventListener("touchstart", onTouchTerrain);
+            window.removeEventListener("touchmove", onTouchTerrain);
+            window.removeEventListener("touchend", onPointerLeave);
             window.removeEventListener("pointerdown", onWorldPanelClick);
             window.removeEventListener("wheel", onWorldPanelWheel);
             window.removeEventListener("resize", onResize);
