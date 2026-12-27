@@ -3872,6 +3872,107 @@ document.addEventListener("DOMContentLoaded", () => {
         groundFlowMap.needsUpdate = true;
         resourceTexture.push(groundFlowMap);
 
+        /* V7: persistent ground transport. R=deposited snow, G=loose powder, B=erosion, A=cyan crystal load. */
+        const transportW = deviceTier === "mobile" ? 48 : 80;
+        const transportH = deviceTier === "mobile" ? 72 : 120;
+        const transportA = new Uint8Array(transportW * transportH * 4);
+        const transportB = new Uint8Array(transportW * transportH * 4);
+        const sampleObs = (u, v) => {
+            const ox = Math.max(0, Math.min(obsW - 1, Math.round(u * (obsW - 1))));
+            const oy = Math.max(0, Math.min(obsH - 1, Math.round(v * (obsH - 1))));
+            const oi = (oy * obsW + ox) * 4;
+            return [obsData[oi] / 255, obsData[oi + 1] / 255, obsData[oi + 3] / 255];
+        };
+        for (let ty = 0; ty < transportH; ty += 1) {
+            for (let tx = 0; tx < transportW; tx += 1) {
+                const [shelter, lee, trail] = sampleObs(tx / (transportW - 1), ty / (transportH - 1));
+                const ti = (ty * transportW + tx) * 4;
+                const loose = (1 - shelter) * (58 + (1 - trail) * 46);
+                transportA[ti] = Math.round(72 + lee * 128 + shelter * 24);
+                transportA[ti + 1] = Math.round(loose);
+                transportA[ti + 2] = Math.round((1 - shelter) * (1 - lee) * 42);
+                transportA[ti + 3] = Math.round(loose * (0.42 + (1 - shelter) * 0.48));
+            }
+        }
+        let transportRead = transportA;
+        let transportWrite = transportB;
+        const transportMap = new THREE.DataTexture(transportRead, transportW, transportH, THREE.RGBAFormat);
+        transportMap.wrapS = THREE.ClampToEdgeWrapping;
+        transportMap.wrapT = THREE.ClampToEdgeWrapping;
+        transportMap.magFilter = THREE.LinearFilter;
+        transportMap.minFilter = THREE.LinearFilter;
+        transportMap.generateMipmaps = false;
+        transportMap.colorSpace = THREE.NoColorSpace;
+        transportMap.needsUpdate = true;
+        resourceTexture.push(transportMap);
+        let transportClock = 0;
+        const transportAt = (buf, x, y) => {
+            const cx = Math.max(0, Math.min(transportW - 1, x));
+            const cy = Math.max(0, Math.min(transportH - 1, y));
+            return (cy * transportW + cx) * 4;
+        };
+        const transportSample = (buf, fx, fy) => {
+            const x0 = Math.floor(fx);
+            const y0 = Math.floor(fy);
+            const sx = fx - x0;
+            const sy = fy - y0;
+            const i00 = transportAt(buf, x0, y0);
+            const i10 = transportAt(buf, x0 + 1, y0);
+            const i01 = transportAt(buf, x0, y0 + 1);
+            const i11 = transportAt(buf, x0 + 1, y0 + 1);
+            const out = [0, 0, 0, 0];
+            for (let c = 0; c < 4; c += 1) {
+                const a = buf[i00 + c] * (1 - sx) + buf[i10 + c] * sx;
+                const b = buf[i01 + c] * (1 - sx) + buf[i11 + c] * sx;
+                out[c] = a * (1 - sy) + b * sy;
+            }
+            return out;
+        };
+        function stepGroundTransport(deltaSeconds) {
+            transportClock += deltaSeconds;
+            const interval = deviceTier === "mobile" ? 0.52 : 0.34;
+            if (transportClock < interval) return;
+            const dt = Math.min(0.75, transportClock);
+            transportClock = 0;
+            const dirX = windField.dirX;
+            const dirZ = windField.dirZ;
+            const strength = windField.strength;
+            const gust = windField.gust;
+            const meters = (0.42 + strength * 2.15 + gust * 1.25) * dt;
+            const advX = dirX * meters * (transportW / 168);
+            const advZ = dirZ * meters * (transportH / 250);
+            const u8 = v => Math.max(0, Math.min(255, Math.round(v)));
+            for (let y = 0; y < transportH; y += 1) {
+                for (let x = 0; x < transportW; x += 1) {
+                    const here = transportSample(transportRead, x, y);
+                    const upwind = transportSample(transportRead, x - advX, y - advZ);
+                    const [shelter, lee, trail] = sampleObs(x / (transportW - 1), y / (transportH - 1));
+                    const friction = 0.28 + shelter * 0.58 + trail * 0.16;
+                    const carry = (1 - friction) * (0.22 + strength * 0.78);
+                    let loose = here[1] * (1 - carry) + upwind[1] * carry;
+                    const pickup = (1 - shelter) * (10 + strength * 28 + gust * 36) * dt * (1 - trail * 0.45);
+                    const settle = loose * (shelter * 0.42 + lee * 0.34 + trail * 0.12) * dt;
+                    loose = Math.max(0, loose + pickup - settle);
+                    const erode = (1 - shelter) * (1 - lee) * strength * (0.35 + gust) * dt * 46;
+                    let deposited = here[0] * (1 - dt * 0.015) + settle * 0.85 - erode * 0.55;
+                    if (gust < 0.16) deposited += lee * dt * 8;
+                    let erosion = here[2] * (1 - dt * 0.22) + erode * 0.65;
+                    if (strength < 0.45) erosion *= 1 - dt * 0.35;
+                    const crystal = loose * (0.34 + (1 - shelter) * 0.55) + erosion * 0.18;
+                    const wi = (y * transportW + x) * 4;
+                    transportWrite[wi] = u8(deposited);
+                    transportWrite[wi + 1] = u8(loose);
+                    transportWrite[wi + 2] = u8(erosion);
+                    transportWrite[wi + 3] = u8(crystal);
+                }
+            }
+            const swap = transportRead;
+            transportRead = transportWrite;
+            transportWrite = swap;
+            transportMap.image.data = transportRead;
+            transportMap.needsUpdate = true;
+        }
+
         const MAX_FOOTPRINTS = 20;
         const footprintBuffer = Array.from({ length: MAX_FOOTPRINTS }, () => new THREE.Vector4(9999, 9999, 0, 0));
         let footprintWriteIndex = 0;
@@ -3889,7 +3990,8 @@ document.addEventListener("DOMContentLoaded", () => {
             windDir: { value: new THREE.Vector2(windField.dirX, windField.dirZ) },
             windOffset: { value: new THREE.Vector2(0, 0) },
             windStrength: { value: windField.strength },
-            gust: { value: windField.gust }
+            gust: { value: windField.gust },
+            transportMap: { value: transportMap }
         };
 
         /* Extended alpine valley terrain (168m x 250m) eliminating abrupt horizon seams. */
@@ -3925,7 +4027,7 @@ document.addEventListener("DOMContentLoaded", () => {
             roughness: 0.90,
             metalness: 0.02
         });
-        terrainMaterial.customProgramCacheKey = () => "knowme-ground-flowmap-v12";
+        terrainMaterial.customProgramCacheKey = () => "knowme-ground-flowmap-v13";
         terrainMaterial.onBeforeCompile = shader => {
             shader.uniforms.uKnowmeTime = terrainUniforms.time;
             shader.uniforms.uKnowmePointerXZ = terrainUniforms.pointerXZ;
@@ -3934,6 +4036,8 @@ document.addEventListener("DOMContentLoaded", () => {
             shader.uniforms.uWindDir = terrainUniforms.windDir;
             shader.uniforms.uWindStrength = terrainUniforms.windStrength;
             shader.uniforms.uGust = terrainUniforms.gust;
+            shader.uniforms.uWindOffset = terrainUniforms.windOffset;
+            shader.uniforms.uTransportMap = terrainUniforms.transportMap;
             shader.uniforms.uFlowMap = terrainUniforms.flowMap;
             shader.uniforms.uObstacleMap = terrainUniforms.obstacleMap;
             shader.uniforms.uObsBounds = terrainUniforms.obsBounds;
@@ -3971,8 +4075,9 @@ document.addEventListener("DOMContentLoaded", () => {
                         float leeMound = obs.g * 0.16;
                         float trailDent = -obs.a * 0.035;
                         float distanceToCursor = distance(point, uKnowmePointerXZ);
-                        float influence = exp(-distanceToCursor * distanceToCursor * 0.42);
-                        float depression = -0.18 * influence * uKnowmePointerStrength;
+                        float influence = exp(-distanceToCursor * distanceToCursor * 0.55);
+                        float rim = exp(-pow(distanceToCursor - 0.78, 2.0) * 5.4) * (1.0 - influence);
+                        float depression = (-0.15 * influence + 0.055 * rim) * uKnowmePointerStrength;
                         float windWave = sin(point.x * 0.042 + point.y * 0.031 + uKnowmeTime * 0.22) * 0.014;
                         float fpSum = 0.0;
                         for (int i = 0; i < 20; i++) fpSum += knowmeBootPrint(point, uFootprints[i]);
@@ -4014,6 +4119,8 @@ document.addEventListener("DOMContentLoaded", () => {
                     uniform sampler2D uFlowMap;
                     uniform sampler2D uObstacleMap;
                     uniform vec4 uObsBounds;
+                    uniform vec2 uWindOffset;
+                    uniform sampler2D uTransportMap;
                     uniform sampler2D uIceAlbedo;
                     varying float vKnowmeCompact;
                     varying vec3 vTerrainWPos;
@@ -4077,8 +4184,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
                     /* 3-scale advection aligned strictly with shared WindField */
                     float flowRate = 0.05 + effectiveWind * 0.20 + uGust * 0.22;
-                    float flowP0 = fract(uKnowmeTime * flowRate);
-                    float flowP1 = fract(uKnowmeTime * flowRate + 0.5);
+                    float flowPhase = length(uWindOffset) * (0.028 + flowRate * 0.08);
+                    float flowP0 = fract(flowPhase);
+                    float flowP1 = fract(flowPhase + 0.5);
                     float flowW = abs(flowP0 * 2.0 - 1.0);
                     float flowDist = 4.2 + uGust * 5.6;
                     vec2 flowUvBase = vec2(dot(twp, localWind) * 0.14, dot(twp, localPerp) * 0.56);
@@ -4105,6 +4213,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
                     float driftSheet = smoothstep(0.32, 0.74, macroStream * 0.34 + mesoStream * 0.38 + fineStreak * 0.28)
                         * (0.34 + transportAmt * 0.56 + uGust * 0.34) * (1.0 - shelter * 0.68);
+                    vec4 transport = texture2D(uTransportMap, obsUv);
+                    float depositedSnow = transport.r;
+                    float loosePowder = transport.g;
+                    float erodedIce = transport.b;
+                    float crystalLoad = transport.a;
+                    iceMask = clamp(iceMask + erodedIce * shearExposure * 0.62, 0.0, 0.92);
+                    driftSheet *= mix(0.22, 1.0, loosePowder);
 
                     vec2 iceUvA = twp * 0.14 + vec2(tMacro * 0.06, -tMacro * 0.05);
                     vec3 glacialTex = texture2D(uIceAlbedo, iceUvA).rgb;
@@ -4123,6 +4238,8 @@ document.addEventListener("DOMContentLoaded", () => {
                     /* Clearly legible wind-transported cyan-white powder trails integrated right into the snow surface */
                     vec3 powderStreamCol = mix(vec3(0.40, 0.80, 0.94), vec3(0.90, 0.98, 1.0), fineStreak * 0.72 + 0.18);
                     groundCol = mix(groundCol, powderStreamCol, clamp(driftSheet * 0.68, 0.0, 0.78));
+                    groundCol = mix(groundCol, vec3(0.93, 0.97, 0.99), depositedSnow * (0.20 + leeAccum * 0.34));
+                    groundCol = mix(groundCol, vec3(0.58, 0.84, 0.92), crystalLoad * loosePowder * 0.42);
 
                     /* Contact ambient occlusion under trees, rocks & Igloo + boot compaction darkening */
                     groundCol *= mix(0.46, 1.0, contactAO);
@@ -4449,32 +4566,82 @@ document.addEventListener("DOMContentLoaded", () => {
         const treeArchCount = deviceTier === "mobile" ? 2 : 3;
         const treeArchetypes = Array.from({ length: treeArchCount }, (_, idx) => createTreeArchetype(idx));
 
+        const applyBarkFrostShader = (material, cacheKey, withWindSway) => {
+            material.customProgramCacheKey = () => cacheKey;
+            material.onBeforeCompile = shader => {
+                shader.uniforms.uWindDir = terrainUniforms.windDir;
+                shader.uniforms.uWindStrength = terrainUniforms.windStrength;
+                shader.uniforms.uGust = terrainUniforms.gust;
+                shader.uniforms.uKnowmeTime = terrainUniforms.time;
+                shader.vertexShader = shader.vertexShader
+                    .replace(
+                        "#include <common>",
+                        `#include <common>
+                        uniform vec2 uWindDir;
+                        uniform float uWindStrength;
+                        uniform float uGust;
+                        uniform float uKnowmeTime;
+                        varying vec3 vBarkWPos;
+                        varying vec3 vBarkWNorm;`
+                    )
+                    .replace(
+                        "#include <begin_vertex>",
+                        withWindSway
+                            ? `#include <begin_vertex>
+                            float bTip = smoothstep(0.28, 1.85, length(position.xz)) * smoothstep(0.4, 4.5, position.y);
+                            float bPhase = dot(position.xz, vec2(1.9, 2.3));
+                            float bWave = sin(uKnowmeTime * 1.55 + bPhase) * (0.045 + uGust * 0.055) * uWindStrength;
+                            transformed.x += uWindDir.x * bWave * bTip;
+                            transformed.z += uWindDir.y * bWave * bTip;
+                            transformed.y += cos(uKnowmeTime * 1.9 + bPhase) * 0.015 * bTip * uWindStrength;`
+                            : "#include <begin_vertex>"
+                    )
+                    .replace(
+                        "#include <worldpos_vertex>",
+                        `#include <worldpos_vertex>
+                        vec4 bwp = vec4(transformed, 1.0);
+                        #ifdef USE_INSTANCING
+                            bwp = instanceMatrix * bwp;
+                        #endif
+                        bwp = modelMatrix * bwp;
+                        vBarkWPos = bwp.xyz;
+                        vec3 bwn = objectNormal;
+                        #ifdef USE_INSTANCING
+                            bwn = mat3(instanceMatrix) * bwn;
+                        #endif
+                        vBarkWNorm = normalize(mat3(modelMatrix) * bwn);`
+                    );
+                shader.fragmentShader = shader.fragmentShader
+                    .replace(
+                        "#include <common>",
+                        `#include <common>
+                        uniform vec2 uWindDir;
+                        varying vec3 vBarkWPos;
+                        varying vec3 vBarkWNorm;
+                        ${ICE_GLSL_COMMON}`
+                    )
+                    .replace(
+                        "#include <color_fragment>",
+                        `#include <color_fragment>
+                        vec3 bkN = normalize(vBarkWNorm);
+                        float bkNoise = kNoise3(vBarkWPos * 3.4);
+                        float bkWindFace = clamp(dot(bkN.xz, -uWindDir), 0.0, 1.0);
+                        float bkUpFace = smoothstep(0.18, 0.72, bkN.y);
+                        float bkFrost = clamp((bkWindFace * 0.34 + bkUpFace * 0.62) * (0.48 + 0.52 * bkNoise), 0.0, 0.76);
+                        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.84, 0.91, 0.95), bkFrost);`
+                    );
+            };
+        };
         const trunkMaterial = new THREE.MeshStandardMaterial({
             color: 0x6f5947, map: spruceBarkTexture, normalMap: spruceBarkNormal, roughnessMap: spruceBarkRoughness,
             normalScale: new THREE.Vector2(0.38, 0.38), roughness: 0.96, metalness: 0.0
         });
+        applyBarkFrostShader(trunkMaterial, "knowme-spruce-trunk-frost-v6", false);
         const branchMaterial = new THREE.MeshStandardMaterial({
             color: 0x5c4a3c, map: spruceBarkTexture, normalMap: spruceBarkNormal, roughnessMap: spruceBarkRoughness,
             normalScale: new THREE.Vector2(0.28, 0.28), roughness: 0.95, metalness: 0.0
         });
-        branchMaterial.onBeforeCompile = shader => {
-            shader.uniforms.uWindDir = terrainUniforms.windDir;
-            shader.uniforms.uWindStrength = terrainUniforms.windStrength;
-            shader.uniforms.uGust = terrainUniforms.gust;
-            shader.uniforms.uKnowmeTime = terrainUniforms.time;
-            shader.vertexShader = shader.vertexShader
-                .replace("#include <common>", "#include <common>\nuniform vec2 uWindDir;\nuniform float uWindStrength;\nuniform float uGust;\nuniform float uKnowmeTime;")
-                .replace(
-                    "#include <begin_vertex>",
-                    `#include <begin_vertex>
-                    float bTip = smoothstep(0.28, 1.85, length(position.xz)) * smoothstep(0.4, 4.5, position.y);
-                    float bPhase = dot(position.xz, vec2(1.9, 2.3));
-                    float bWave = sin(uKnowmeTime * 1.55 + bPhase) * (0.045 + uGust * 0.055) * uWindStrength;
-                    transformed.x += uWindDir.x * bWave * bTip;
-                    transformed.z += uWindDir.y * bWave * bTip;
-                    transformed.y += cos(uKnowmeTime * 1.9 + bPhase) * 0.015 * bTip * uWindStrength;`
-                );
-        };
+        applyBarkFrostShader(branchMaterial, "knowme-spruce-branch-frost-wind-v6", true);
 
         const boughGeo = createVolumetricBoughGeo();
         const boughMaterial = new THREE.MeshStandardMaterial({
@@ -4799,7 +4966,7 @@ document.addEventListener("DOMContentLoaded", () => {
         rockAnchors.forEach((rk, ri) => {
             const wi = rockWrite[rk.variant]++;
             const gy = groundHeight(rk.x, rk.z);
-            dummy.position.set(rk.x, gy + rk.sy * 0.14, rk.z);
+            dummy.position.set(rk.x, gy + rk.sy * 0.02, rk.z);
             dummy.rotation.set(0.06 * Math.sin(rk.rotation), rk.rotation, 0.05 * Math.cos(rk.rotation));
             dummy.scale.set(rk.sx, rk.sy, rk.sz);
             dummy.updateMatrix();
@@ -5111,6 +5278,37 @@ document.addEventListener("DOMContentLoaded", () => {
         const domeInnerShell = new THREE.Mesh(domeInnerGeometry, domeInnerMaterial);
         domeInnerShell.renderOrder = 1;
         finalClearing.add(domeInnerShell);
+
+        /* V6: Radial frosted-ice interior vault ribs & perimeter floor frost seal */
+        const vaultRibsGroup = new THREE.Group();
+        vaultRibsGroup.name = "IglooVaultRibs";
+        const vaultRibAngles = [0.68, 1.48, 2.28, 3.14, 4.00, 4.80, 5.60];
+        const ribSegs = isMobile ? 12 : 18;
+        vaultRibAngles.forEach(ang => {
+            const pts = [];
+            for (let i = 0; i <= ribSegs; i += 1) {
+                const t = i / ribSegs;
+                const y = 0.44 + t * (domeHeight - 0.52);
+                const nh = THREE.MathUtils.clamp(y / domeHeight, 0, 0.96);
+                const r = (innerVaultRadius - 0.06) * Math.sqrt(Math.max(0.02, 1 - nh * nh));
+                pts.push(new THREE.Vector3(Math.sin(ang) * r, y, Math.cos(ang) * r));
+            }
+            const ribGeo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), ribSegs, 0.065, 6, false);
+            vaultRibsGroup.add(new THREE.Mesh(ribGeo, iceBlockMaterial));
+        });
+        const crownCollar = new THREE.Mesh(new THREE.TorusGeometry(0.92, 0.085, 8, isMobile ? 24 : 36), iceBlockMaterial);
+        crownCollar.rotation.x = Math.PI / 2;
+        crownCollar.position.y = domeHeight - 0.22;
+        vaultRibsGroup.add(crownCollar);
+        const baseFrostSeal = new THREE.Mesh(
+            new THREE.TorusGeometry(innerVaultRadius - 0.05, 0.14, 8, isMobile ? 32 : 48, Math.PI * 1.78),
+            IceMaterials.fineFrost
+        );
+        baseFrostSeal.name = "IglooBaseSeal";
+        baseFrostSeal.rotation.set(Math.PI / 2, 0, Math.PI * 0.61);
+        baseFrostSeal.position.y = 0.50;
+        vaultRibsGroup.add(baseFrostSeal);
+        finalClearing.add(vaultRibsGroup);
 
         /* Sculpted Vaulted Entrance Vestibule Tunnel bridging exterior archway smoothly to interior chamber. */
         const entryFrame = new THREE.Group();
@@ -6891,7 +7089,36 @@ document.addEventListener("DOMContentLoaded", () => {
                 caseLight.position.set(facingIn * 0.06, 0.58, 0.06);
                 pc.add(caseLight);
             }
+
+            /* V6: Routed external rear DisplayPort + power cable loom anchoring PC to monitor workstation */
+            const dpCurve = new THREE.CatmullRomCurve3([
+                new THREE.Vector3(-facingIn * 0.06, 0.36, -0.32),
+                new THREE.Vector3(-facingIn * 0.14, 0.24, -0.46),
+                new THREE.Vector3(-facingIn * 0.30, 0.42, -0.50),
+                new THREE.Vector3(-facingIn * 0.44, 0.92, -0.44)
+            ]);
+            const pwrCurve = new THREE.CatmullRomCurve3([
+                new THREE.Vector3(-facingIn * 0.02, 0.16, -0.32),
+                new THREE.Vector3(-facingIn * 0.10, 0.04, -0.48),
+                new THREE.Vector3(-facingIn * 0.52, 0.03, -0.52)
+            ]);
+            pc.add(
+                new THREE.Mesh(new THREE.TubeGeometry(dpCurve, isMobile ? 8 : 12, 0.011, 6, false), pcChassisDarkMat),
+                new THREE.Mesh(new THREE.TubeGeometry(pwrCurve, isMobile ? 6 : 10, 0.014, 6, false), pcChassisDarkMat)
+            );
         });
+
+        /* V6: Shared floor cable raceway & grounded aluminum power-conditioning strip behind desks */
+        const labRaceway = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.048, 0.18), pcChassisDarkMat);
+        labRaceway.name = "WorkstationCableRaceway";
+        labRaceway.position.set(0, 0.564, -2.32);
+        pcHardwareGroup.add(labRaceway);
+        const powerStrip = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.056, 0.12), pcAlumMat);
+        powerStrip.position.set(0, 0.592, -2.32);
+        pcHardwareGroup.add(powerStrip);
+        const stripLed = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.012, 0.016), pcLedCyan);
+        stripLed.position.set(-0.36, 0.622, -2.26);
+        pcHardwareGroup.add(stripLed);
 
         /* Removed 7 unnecessary decorative interiorCrystal octahedrons for clean workstation composition */
 
@@ -7182,10 +7409,14 @@ document.addEventListener("DOMContentLoaded", () => {
             windField.strength = (0.62 + windField.gust * 0.95) * calmScale;
             windField.turbulence = (0.18 + windField.gust * 0.28) * calmScale;
 
-            const groundAdvSpeed = deltaSeconds * (0.85 + windField.strength * 2.1);
+            const groundAdvSpeed = deltaSeconds * (0.85 + windField.strength * 2.1) * (0.35 + windField.gust * 0.65);
             terrainUniforms.windDir.value.set(windField.dirX, windField.dirZ);
             terrainUniforms.windOffset.value.x += windField.dirX * groundAdvSpeed;
             terrainUniforms.windOffset.value.y += windField.dirZ * groundAdvSpeed;
+            const wo = terrainUniforms.windOffset.value;
+            wo.x = ((wo.x % 96) + 96) % 96;
+            wo.y = ((wo.y % 96) + 96) % 96;
+            stepGroundTransport(deltaSeconds);
             terrainUniforms.windStrength.value = windField.strength;
             terrainUniforms.gust.value = windField.gust;
             window.__KNOWME_WIND_DEBUG__ = {
@@ -7198,6 +7429,8 @@ document.addEventListener("DOMContentLoaded", () => {
                 flowMapSize: flowMapSize,
                 flowScales: 3,
                 transportThreshold: 0.26,
+                transportMap: `${transportW}x${transportH}`,
+                depositedPersistent: true,
                 iglooShelterEnabled: true,
                 branchSnowEnabled: true
             };
@@ -8168,20 +8401,20 @@ document.addEventListener("DOMContentLoaded", () => {
                     : index === 5
                         ? (isMobile ? 4.35 : 6.5)
                         : index === 6
-                            ? (isMobile ? 3.55 : 4.85)
+                            ? (isMobile ? 4.45 : (deviceTier === "tablet" ? 5.45 : 6.10))
                             : (isMobile ? 4.35 : 6.4);
-            const screenWidth = isPortraitView ? Math.min(baseWidth, Math.max(3.1, viewportAspect * 7.8)) : baseWidth;
+            const screenWidth = isPortraitView ? Math.min(baseWidth, Math.max(3.35, viewportAspect * 8.2)) : baseWidth;
             const screenHeight = screenWidth * (canvas.height / panelWidth);
-            /* Panel 6 is placed standalone OUTSIDE the igloo dome/entrance so zero wall occlusion occurs. */
+            /* Panel 6 sits clearly LEFT and FORWARD of the igloo vestibule (z≈-139.26) so zero clipping or entrance obstruction occurs. */
             const distance = index === 6
-                ? (isPortraitView ? 5.1 : (isMobile ? 5.2 : 5.4))
+                ? (isPortraitView ? 4.35 : (isMobile ? 4.55 : (deviceTier === "tablet" ? 4.70 : 4.85)))
                 : index === 0
                     ? (isPortraitView ? 8.1 : (isMobile ? 7.1 : 8.2))
                     : index === 1
                         ? (isPortraitView ? 8.2 : (isMobile ? 7.2 : 8.3))
                         : (isPortraitView ? 8.2 : (isMobile ? 7.2 : 8.4));
             const lateral = index === 6
-                ? (isPortraitView ? 0 : (isMobile ? -2.05 : -2.65))
+                ? (isPortraitView ? -0.55 : (isMobile ? -2.65 : (deviceTier === "tablet" ? -3.45 : -4.25)))
                 : index === 0
                     ? (isPortraitView ? 0 : (isMobile ? -0.68 : -0.92))
                     : index === 1
@@ -8189,21 +8422,21 @@ document.addEventListener("DOMContentLoaded", () => {
                         : (isPortraitView ? 0 : side * (isMobile ? 0.85 : 1.15));
             const anchor = cameraPoint.clone().addScaledVector(forward, distance).addScaledVector(cameraRight, lateral);
             const root = new THREE.Group();
-            const panelBaseLift = index === 6 ? 1.88 : index === 0 ? 3.05 : index === 1 ? 3.18 : 2.28;
+            const panelBaseLift = index === 6 ? 2.02 : index === 0 ? 3.05 : index === 1 ? 3.18 : 2.28;
             root.position.set(anchor.x, groundHeight(anchor.x, anchor.z) + panelBaseLift, anchor.z);
             const towardCamera = cameraPoint.clone().sub(anchor);
             towardCamera.y = 0;
             towardCamera.normalize();
-            const yawOffset = isPortraitView ? 0 : (index === 6 ? 0.14 : -side * 0.10);
+            const yawOffset = isPortraitView ? (index === 6 ? 0.08 : 0) : (index === 6 ? 0.20 : -side * 0.10);
             root.rotation.set(-0.032, Math.atan2(towardCamera.x, towardCamera.z) + yawOffset, 0);
 
             const screenCenterY = screenHeight * 0.5;
             /* Crisp frosted glass backing without blurry transmission render-target pass. */
             const backingMaterial = new THREE.MeshPhysicalMaterial({
-                color: 0x0b354b, roughness: 0.14, metalness: 0.28,
+                color: 0x072638, roughness: 0.14, metalness: 0.28,
                 clearcoat: 1.0, clearcoatRoughness: 0.08,
-                emissive: 0x0a445d, emissiveIntensity: 0.18,
-                transparent: true, opacity: 0.26,
+                emissive: 0x0c4e6b, emissiveIntensity: 0.24,
+                transparent: true, opacity: 0.42,
                 depthWrite: false, side: THREE.DoubleSide
             });
             const backing = new THREE.Mesh(
@@ -8381,6 +8614,7 @@ document.addEventListener("DOMContentLoaded", () => {
         function onPointerOut(event) {
             if (!event.relatedTarget) onPointerLeave();
         }
+        let touchSnowScroll = 0;
         function onTouchTerrain(event) {
             if (!event.touches || !event.touches.length) return;
             const nativeControl = event.target && event.target.closest
@@ -8391,6 +8625,11 @@ document.addEventListener("DOMContentLoaded", () => {
                 return;
             }
             const t = event.touches[0];
+            if (event.type === "touchstart") touchSnowScroll = window.scrollY;
+            if (Math.abs(window.scrollY - touchSnowScroll) > 4) {
+                pointerActiveTarget = 0;
+                return;
+            }
             pointerTarget.x = clamp01(t.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
             pointerTarget.y = 1 - clamp01(t.clientY / Math.max(1, window.innerHeight)) * 2;
             pointerEnabled = true;
@@ -8665,10 +8904,10 @@ document.addEventListener("DOMContentLoaded", () => {
                 visibility = Number.isFinite(visibility) ? clamp01(visibility) : 0;
                 const isShown = visibility > 0.012;
                 entry.material.opacity = visibility;
-                entry.backingMaterial.opacity = visibility * 0.30;
-                entry.supportMaterial.opacity = visibility * 0.72;
-                entry.backingMaterial.emissiveIntensity = entry.hoveredKind ? 0.38 : 0.18;
-                entry.supportMaterial.emissiveIntensity = entry.hoveredKind ? 0.40 : 0.22;
+                entry.backingMaterial.opacity = visibility * 0.46;
+                entry.supportMaterial.opacity = visibility * 0.78;
+                entry.backingMaterial.emissiveIntensity = entry.hoveredKind ? 0.42 : 0.24;
+                entry.supportMaterial.emissiveIntensity = entry.hoveredKind ? 0.42 : 0.24;
                 entry.root.visible = isShown;
                 entry.mesh.visible = isShown;
                 if (entry.backing) entry.backing.visible = isShown;
